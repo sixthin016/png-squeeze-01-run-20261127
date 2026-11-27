@@ -1,5 +1,18 @@
 // png-squeeze: squeeze 1280x720 screenshots into the smallest lossless PNG.
 //
+// v2 ("Constant Proton" fix): the v1 entry scored 707,758 locally but only
+// rank 875/2,089 live — 11-18% larger per instance than rank 1. Measurement
+// showed the gap is the deflate, not the filters or the forms: real zopfli
+// beats zlib-9 by 12-17% on the winner's filtered data, while v1's custom
+// deflate (single longest match, one parse) only matched zlib-9. So v2
+// replaces the deflate with a zopfli-class encoder that records the
+// Pareto frontier of (length, distance) matches per position, iterates the
+// optimal parse under re-estimated entropy costs, and splits blocks where
+// the token stream's own statistics say two Huffman trees beat one. It
+// also adds the reference's per-row brute-force filter choice on the
+// winning form. Everything else is v1: form reduction, filter screening,
+// the exact-bit fixed-vs-dynamic choice, and the pixel-exact self-check.
+//
 // One program, one run over the whole set: it reads /input/<id>/image.png for
 // i001..i008 and writes /output/<id>/image.png for each, creating the output
 // directories itself. Pure Node built-ins, no installs, no network, no clock,
@@ -12,12 +25,17 @@
 //   2. Filter screening: every fixed filter (None/Sub/Up/Paeth) plus the
 //      minimum-sum and fewest-pairs adaptive choices, weighed by a real zlib
 //      run at level 6, the smallest kept.
-//   3. A zopfli-class deflate of its own: hash-chain LZ77, optimal-parsing
-//      dynamic programming with a re-estimated Huffman cost model, block
-//      splitting and fixed-vs-dynamic block choice. Whatever it writes is
+//   3. Brute-force filters on the winning form: each row tries all five
+//      filters, weighed by a real deflate at level 4 of the row behind the
+//      32 KiB written before it; kept only when a real zlib-6 run says the
+//      whole stream is smaller.
+//   4. A zopfli-class deflate of its own (see the deflate section): hash
+//      chains over a 4-byte hash, the Pareto frontier of matches per
+//      position, iterated optimal parsing with entropy costs, block
+//      splitting, exact-bit fixed-vs-dynamic choice. Whatever it writes is
 //      compared against zlib level 9 on the same filtered data and the smaller
 //      stream wins, so the entry can never do worse than zlib.
-//   4. Self-check: every output PNG is decoded again and compared pixel for
+//   5. Self-check: every output PNG is decoded again and compared pixel for
 //      pixel with the input; a mismatch falls back to a stored copy.
 //
 // Written from the PNG specification and the competition's published rules
@@ -589,6 +607,45 @@ function chunkBytes(form) {
   return (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
 }
 
+// Brute-force filter choice (the reference's method, scale.mjs): each row
+// tries all five filters, weighed by a real deflate at level 4 of the row
+// behind the 32 KiB of filtered data written before it (as the dictionary),
+// the smallest kept. Costs one small deflate per filter per row, but the
+// cost it measures is the deflate's own, including the matches a filter
+// enables across the row boundary — which the minsum/pairs/entropy
+// heuristics cannot see.
+const BRUTE_CONTEXT = 32768;
+const BRUTE_LEVEL = 4;
+
+function filteredBrute(samples, width, height, bpp) {
+  const stride = width * bpp;
+  const raw = new Uint8Array(height * (stride + 1));
+  const trial = [];
+  for (let t = 0; t < 5; t++) {
+    const row = new Uint8Array(stride + 1);
+    row[0] = t;
+    trial.push(row);
+  }
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
+    let type = 0;
+    let best = Infinity;
+    for (let t = 0; t < 5; t++) {
+      filterRow(t, cur, prev, bpp, trial[t].subarray(1));
+      const cost = deflateSync(trial[t], before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
+      if (cost < best) {
+        best = cost;
+        type = t;
+      }
+    }
+    raw.set(trial[type], at);
+  }
+  return raw;
+}
+
 // Screen every form and filter choice with a real zlib run at level 6 and
 // keep the smallest total (zlib stream + PLTE/tRNS chunks). Returns
 // { form, raw } with the winner's filtered data.
@@ -609,15 +666,29 @@ function screen(rgba, width, height) {
 // The final deflate of the winner's filtered data: the zopfli-class stream
 // when it beats zlib level 9 on the same data, else zlib's. Returns the
 // zlib stream (header + deflate + Adler-32).
+//
+// The z2 effort is tiered by the filtered data's size, because the score
+// a byte saves is highest where the scale is smallest (palette/grey
+// instances, ~0.9 MB of filtered data) and the search is cheapest there
+// too, while the big RGB/RGBA streams (~2.8-3.7 MB) cost seconds per
+// megabyte for a few hundred bytes. Measured on the practice set's two
+// known streams (zlib-9 in brackets): palette 922 KB, chain 1024 / 3
+// iters / 4 parts, 10,917 [12,358] in 5.5 s; RGB 2.77 MB, chain 256 /
+// 1 iter, 49,930 [51,795] in ~8 s. The tier is a pure function of the
+// input size, so the output stays deterministic. The 60 s wall is the
+// binding constraint: the full config runs only where it pays, and the
+// big streams get the cheapest z2 config that still beats zlib-9.
 function deflateBest(raw) {
   const z9 = deflateSync(raw, { level: 9 });
-  // The custom deflate only ever beats zlib-9 on large, match-rich
-  // streams (on the practice set it wins only when the zlib-9 output
-  // exceeds ~100 KB, and loses below ~64 KB), while costing seconds
-  // per megabyte. Gate it on the zlib-9 size: a pure function of the
-  // input, so the output stays deterministic.
-  if (z9.length <= 80000) return z9;
-  const mine = zopfliDeflate(raw);
+  if (raw.length <= 1200000) {
+    const mine = z2deflate(raw, { chain: 1024, iters: 3, maxParts: 4, nice: 258 });
+    return mine.length < z9.length ? mine : z9;
+  }
+  if (raw.length <= 2000000) {
+    const mine = z2deflate(raw, { chain: 512, iters: 2, maxParts: 4, nice: 258 });
+    return mine.length < z9.length ? mine : z9;
+  }
+  const mine = z2deflate(raw, { chain: 256, iters: 1, maxParts: 1, nice: 258 });
   return mine.length < z9.length ? mine : z9;
 }
 
@@ -670,8 +741,20 @@ function sameRgba(a, b) {
 
 // Compress one screenshot. Returns the answer PNG bytes.
 function squeeze(rgba, width, height) {
-  const { form, raw } = screen(rgba, width, height);
-  const zlib = deflateBest(raw);
+  const scr = screen(rgba, width, height);
+  const { form } = scr;
+  // Brute-force refinement on the winning form only: its per-row filter
+  // choices are re-decided by real deflate cost, and the brute raw replaces
+  // the screen winner only when a real zlib-6 run says it is smaller.
+  let bestRaw = scr.raw;
+  let bestBytes = scr.bytes;
+  const brute = filteredBrute(form.samples, width, height, form.bpp);
+  const bz = deflateSync(brute, { level: 6, memLevel: 8 });
+  if (bz.length + chunkBytes(form) < bestBytes) {
+    bestRaw = brute;
+    bestBytes = bz.length + chunkBytes(form);
+  }
+  const zlib = deflateBest(bestRaw);
   const png = pngOfForm(width, height, form, zlib);
   const back = decodePng(png);
   if (back.ok && back.width === width && back.height === height && sameRgba(back.rgba, rgba)) return png;
@@ -698,11 +781,11 @@ function squeeze(rgba, width, height) {
 // ---------------------------------------------------------------------------
 
 const BLOCK = 200000;
-const MAX_CHAIN = 256;
-const NICE_LEN = 64;
 const MAX_MATCH = 258;
 const MIN_MATCH = 3;
 const WINDOW = 32768;
+// Records per position in the match frontier (z2's sparse sublen table).
+const MAXREC = 4;
 
 // Length symbols: base length and extra bits for symbols 257..285.
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
@@ -735,15 +818,6 @@ const DIST_SYM_EXT = new Int16Array(WINDOW + 1);
     DIST_SYM_EXT[d] = d - DIST_BASE[s];
   }
 }
-// Candidate lengths for a longest match of length L (boundaries <= L, plus L).
-const LEN_CANDS = [];
-for (let l = MIN_MATCH; l <= MAX_MATCH; l++) {
-  const c = [];
-  for (const s of LEN_STEPS) if (s <= l) c.push(s);
-  if (c[c.length - 1] !== l) c.push(l);
-  LEN_CANDS[l] = c;
-}
-
 // Fixed-Huffman code lengths (RFC 1951 3.2.6).
 const FIXED_LIT_LEN = new Uint8Array(288);
 for (let s = 0; s < 288; s++) FIXED_LIT_LEN[s] = s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8;
@@ -939,79 +1013,212 @@ function hash3(data, i) {
   return ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & 0x7fff;
 }
 
+function hash4(data, i) {
+  let h = data[i];
+  h = ((h << 5) ^ data[i + 1]) & 0xffff;
+  h = ((h << 5) ^ data[i + 2]) & 0xffff;
+  h = ((h << 5) ^ data[i + 3]) & 0xffff;
+  return h;
+}
+
 // The length of the match between data[cand..] and data[i..], at most maxLen.
-function matchLen(data, cand, i, maxLen) {
+// Jumps over identical runs (zopfli's HASH_SAME): when both positions
+// start runs of the same byte, the match covers the shorter run at once
+// instead of one byte at a time. This is what makes long flat runs cheap
+// to search: a run of 200 identical bytes is skipped in O(1).
+function matchLen(data, cand, i, maxLen, same, winStart) {
   let len = 0;
+  if (data[cand] === data[i]) {
+    const sc = same[cand - winStart];
+    const si = same[i - winStart];
+    len = sc < si ? sc : si;
+    if (len >= maxLen) return maxLen;
+  }
   while (len < maxLen && data[cand + len] === data[i + len]) len++;
   return len;
 }
 
-// The longest match (and its distance) at every position of the block
-// [start, end), over the window [winStart, end). lens/dists are indexed by
-// position - start; a length under 3 means no match.
-function findMatches(data, start, end, winStart, lens, dists) {
+// Per-position match records for the block [start, end) over the window
+// [winStart, end). For each position stores up to MAXREC record pairs
+// (length, distance): the candidates that set a new longest-match record
+// while walking the hash chain newest-first, so record r covers lengths
+// (prevLen, len] at distance dist — the Pareto frontier of the sublen
+// table. Returns { cnt, recL, recD } indexed by position - start, each
+// record occupying MAXREC slots.
+//
+// The main walk uses the 4-byte chain (matches of length >= 4); its
+// buckets are far shallower than the 3-byte chain's on photo data, so the
+// walk visits ~5x fewer hopeless candidates. Length-3 matches (whose 4th
+// byte differs) are recovered from the 3-byte chain's head when no longer
+// match was found. A long run of one byte short-circuits the walk
+// (zopfli's HASH_SAME shortcut), which makes flat/filtered data cheap.
+function findMatches2(data, start, end, winStart, chain, nice) {
+  const n = end - start;
+  const cnt = new Uint8Array(n);
+  const recL = new Uint16Array(n * MAXREC);
+  const recD = new Uint16Array(n * MAXREC);
   const head = new Int32Array(32768).fill(-1);
   const prev = new Int32Array(end - winStart).fill(-1);
-  const n = data.length;
+  const head4 = new Int32Array(65536).fill(-1);
+  const prev4 = new Int32Array(end - winStart).fill(-1);
+  const total = data.length;
+  // Run lengths of identical bytes starting at each position (capped at
+  // 258), for the long-run shortcut.
+  const same = new Uint16Array(end - winStart + 1);
+  {
+    let run = 0;
+    for (let i = end - 1; i >= winStart; i--) {
+      if (i + 1 < total && data[i] === data[i + 1]) run++;
+      else run = 1;
+      same[i - winStart] = run > 258 ? 258 : run;
+    }
+  }
   for (let i = winStart; i < start; i++) {
-    if (i + 2 >= n) break;
+    if (i + 2 >= total) break;
     const h = hash3(data, i);
     prev[i - winStart] = head[h];
     head[h] = i;
+    if (i + 3 < total) {
+      const h4 = hash4(data, i);
+      prev4[i - winStart] = head4[h4];
+      head4[h4] = i;
+    }
   }
   for (let i = start; i < end; i++) {
+    const p = i - start;
     let bestLen = 0;
-    let bestDist = 0;
-    if (i + MIN_MATCH <= end && i + 2 < n) {
-      const h = hash3(data, i);
-      let cand = head[h];
-      let chain = MAX_CHAIN;
-      const maxLen = Math.min(MAX_MATCH, end - i);
-      while (cand >= winStart && chain-- > 0) {
-        const dist = i - cand;
-        if (dist > WINDOW) break;
-        // A candidate that cannot beat the best length fails one byte check.
-        if (bestLen === 0 || data[cand + bestLen] === data[i + bestLen]) {
-          const len = matchLen(data, cand, i, maxLen);
-          if (len > bestLen) {
-            bestLen = len;
-            bestDist = dist;
-            if (len >= maxLen || len >= NICE_LEN) break;
+    let nrec = 0;
+    const maxLen = Math.min(MAX_MATCH, end - i);
+    if (maxLen >= MIN_MATCH && i + 2 < total) {
+      // Long-run shortcut: a run of >= 258 identical bytes starting here
+      // is a 258 match at distance 1, and no chain walk can beat it.
+      if (same[i - winStart] >= MAX_MATCH && i > winStart && data[i - 1] === data[i]) {
+        cnt[p] = 1;
+        recL[p * MAXREC] = Math.min(MAX_MATCH, maxLen);
+        recD[p * MAXREC] = 1;
+        bestLen = Math.min(MAX_MATCH, maxLen);
+      } else {
+        // Seed with the distance-1 run match when the run continues here.
+        if (i > winStart && data[i - 1] === data[i]) {
+          const rl = same[i - winStart];
+          if (rl >= MIN_MATCH) {
+            bestLen = Math.min(rl, maxLen);
+            recL[p * MAXREC] = bestLen;
+            recD[p * MAXREC] = 1;
+            nrec = 1;
           }
         }
-        cand = prev[cand - winStart];
+        {
+          // Main walk: the 4-byte chain.
+          if (i + 3 < total) {
+            const h4 = hash4(data, i);
+            let cand = head4[h4];
+            let chainLeft = chain;
+            while (cand >= winStart && chainLeft-- > 0) {
+              const dist = i - cand;
+              if (dist > WINDOW) break;
+              if (bestLen < 4 || data[cand + bestLen] === data[i + bestLen]) {
+                const len = matchLen(data, cand, i, maxLen, same, winStart);
+                // Guard: a hash collision can yield a candidate whose first
+                // bytes differ (len < 3). Recording it would corrupt the
+                // DP's length ranges (a length-2 "match" is symbol 256 =
+                // end-of-block). Only real matches enter the record set.
+                if (len >= MIN_MATCH && len > bestLen) {
+                  bestLen = len;
+                  if (nrec < MAXREC) {
+                    recL[p * MAXREC + nrec] = len;
+                    recD[p * MAXREC + nrec] = dist;
+                    nrec++;
+                  } else {
+                    recL[p * MAXREC + MAXREC - 1] = len;
+                    recD[p * MAXREC + MAXREC - 1] = dist;
+                  }
+                  if (len >= maxLen || len >= nice) break;
+                }
+              }
+              cand = prev4[cand - winStart];
+            }
+          }
+          // Length-3 fallback: the 3-byte chain's head, only when no
+          // longer match was found (any >=4 match's candidate is in the
+          // 4-byte chain too, so this only adds exact length-3 matches).
+          if (nrec === 0) {
+            const h3 = hash3(data, i);
+            const cand = head[h3];
+            if (cand >= winStart && i - cand <= WINDOW) {
+              const len = matchLen(data, cand, i, Math.min(3, maxLen), same, winStart);
+              if (len >= MIN_MATCH) {
+                bestLen = len;
+                recL[p * MAXREC] = len;
+                recD[p * MAXREC] = i - cand;
+                nrec = 1;
+              }
+            }
+          }
+        }
+        cnt[p] = nrec;
       }
-      prev[i - winStart] = head[h];
-      head[h] = i;
+      const h2 = hash3(data, i);
+      prev[i - winStart] = head[h2];
+      head[h2] = i;
+      if (i + 3 < total) {
+        const h4b = hash4(data, i);
+        prev4[i - winStart] = head4[h4b];
+        head4[h4b] = i;
+      }
     }
-    lens[i - start] = bestLen;
-    dists[i - start] = bestDist;
   }
+  return { cnt, recL, recD };
 }
 
-// Cost arrays for one DP pass from Huffman code lengths.
-function makeCosts(litLen, distLen) {
+// Entropy costs (-log2 frequency, zero-frequency symbols priced as if they
+// occurred once, zopfli's CalculateEntropy): the DP's cost model. Pricing
+// absent symbols at 0 (as v1 did) made the DP chase symbols that cost a
+// whole code length in the real tree.
+function entropyCosts(litFreq, distFreq) {
   const litCost = new Float64Array(288);
-  for (let s = 0; s < 288; s++) litCost[s] = litLen[s];
-  const lenCost = new Float64Array(MAX_MATCH + 1);
-  for (let l = MIN_MATCH; l <= MAX_MATCH; l++) lenCost[l] = litLen[LEN_SYM[l]] + LEN_BITS[l];
-  const distCost = new Float64Array(WINDOW + 1);
-  for (let d = 1; d <= WINDOW; d++) distCost[d] = distLen[DIST_SYM[d]] + DIST_BITS[d];
-  return { litCost, lenCost, distCost };
+  const distCost = new Float64Array(30);
+  let total = 1;
+  for (let s = 0; s < 288; s++) total += litFreq[s];
+  const log2sum = Math.log2(total);
+  for (let s = 0; s < 288; s++) litCost[s] = litFreq[s] === 0 ? log2sum : log2sum - Math.log2(litFreq[s]);
+  total = 1;
+  for (let s = 0; s < 30; s++) total += distFreq[s];
+  const log2sumD = Math.log2(total);
+  for (let s = 0; s < 30; s++) distCost[s] = distFreq[s] === 0 ? log2sumD : log2sumD - Math.log2(distFreq[s]);
+  return { litCost, distCost };
 }
 
-// Optimal parse of the block [start, end) by dynamic programming: the
-// cheapest sequence of literals and matches under the given costs. Returns
-// a flat token list [len, dist, len, dist, ...] in forward order, where
-// len 1 with dist 0 is a literal (its byte is read from the data while
-// walking) and len >= 3 is a match of that length at that distance.
-function optimalParse(data, start, end, lens, dists, costs) {
+function fixedCosts() {
+  const litCost = new Float64Array(288);
+  const distCost = new Float64Array(30);
+  for (let s = 0; s < 288; s++) litCost[s] = FIXED_LIT_LEN[s];
+  for (let s = 0; s < 30; s++) distCost[s] = 5;
+  return { litCost, distCost };
+}
+
+// Optimal parse of [start, end) by DP over the match records. `costs` is
+// { litCost[288], distCost[30] } (entropy or fixed). Returns tokens as a
+// flat [len, dist, ...] list (len 1 / dist 0 = literal).
+function optimalParse2(data, start, end, rec, costs) {
   const n = end - start;
   const dp = new Float64Array(n + 1).fill(Infinity);
   const choiceLen = new Int16Array(n + 1);
   const choiceDist = new Int32Array(n + 1);
-  const { litCost, lenCost, distCost } = costs;
+  const { litCost, distCost } = costs;
+  // Per-length match cost (length symbol + extra bits) and per-distance
+  // cost, precomputed for this cost model.
+  const lenCost = new Float64Array(MAX_MATCH + 1);
+  for (let l = MIN_MATCH; l <= MAX_MATCH; l++) lenCost[l] = litCost[LEN_SYM[l]] + LEN_BITS[l];
+  const distCostArr = new Float64Array(WINDOW + 1);
+  for (let d = 1; d <= WINDOW; d++) distCostArr[d] = distCost[DIST_SYM[d]] + DIST_BITS[d];
+  let minMatchCost = Infinity;
+  for (let l = MIN_MATCH; l <= MAX_MATCH; l++) {
+    const c = lenCost[l] + distCostArr[1];
+    if (c < minMatchCost) minMatchCost = c;
+  }
   dp[0] = 0;
+  const { cnt, recL, recD } = rec;
   for (let i = 0; i < n; i++) {
     const base = dp[i];
     if (base === Infinity) continue;
@@ -1022,20 +1229,45 @@ function optimalParse(data, start, end, lens, dists, costs) {
       choiceLen[lj] = 1;
       choiceDist[lj] = 0;
     }
-    const L = lens[i];
-    if (L >= MIN_MATCH) {
-      const dc = distCost[dists[i]];
-      const cands = LEN_CANDS[L];
-      for (let k = 0; k < cands.length; k++) {
-        const l = cands[k];
+    const p = i;
+    const nrec = cnt[p];
+    if (nrec === 0) continue;
+    const minAdd = minMatchCost + base;
+    let prevL = 0;
+    for (let r = 0; r < nrec; r++) {
+      const L = recL[p * MAXREC + r];
+      const D = recD[p * MAXREC + r];
+      if (L < MIN_MATCH) continue; // defence: a sub-3 record must never
+      // shift prevL (a length-2 token would emit a bogus length symbol).
+      if (L <= prevL) continue;
+      const dc = distCostArr[D];
+      // Candidate lengths: symbol boundaries in (prevL, L], plus L.
+      for (let s = 0; s < LEN_STEPS.length; s++) {
+        const l = LEN_STEPS[s];
+        if (l <= prevL) continue;
+        if (l > L) break;
         const j = i + l;
+        if (dp[j] <= minAdd) continue;
         const c = base + lenCost[l] + dc;
         if (c < dp[j]) {
           dp[j] = c;
           choiceLen[j] = l;
-          choiceDist[j] = dists[i];
+          choiceDist[j] = D;
         }
       }
+      if (L > prevL) {
+        const l = L;
+        const j = i + l;
+        if (dp[j] > minAdd) {
+          const c = base + lenCost[l] + dc;
+          if (c < dp[j]) {
+            dp[j] = c;
+            choiceLen[j] = l;
+            choiceDist[j] = D;
+          }
+        }
+      }
+      prevL = L;
     }
   }
   const tokens = [];
@@ -1202,36 +1434,185 @@ function emitTokensDynamic(bw, data, start, tokens, isLast, litLen, distLen) {
   bw.put(litCodes[256], litLen[256]);
 }
 
-// Compress one block: one optimal parse under fixed costs, emitted as
-// fixed or dynamic Huffman, whichever is smaller (measured exactly).
-// A second parse under re-estimated dynamic costs was tried and dropped:
-// its cost model misprices symbols absent from the first parse, so the
-// second token set is often worse than the first (e.g. 830 vs 767 bytes
-// on i007 block 0) and it is never compared against the first.
-function emitBlock(bw, data, start, end, isLast, lens, dists) {
-  const costs0 = makeCosts(FIXED_LIT_LEN, FIXED_DIST_LEN);
-  const tokens = optimalParse(data, start, end, lens, dists, costs0);
+// Exact bit size of a token list as a dynamic-Huffman block (header + tokens).
+function dynamicBits(data, start, tokens, litLen, distLen) {
+  let nLit = 286;
+  while (nLit > 257 && litLen[nLit - 1] === 0) nLit--;
+  let nDist = 30;
+  while (nDist > 1 && distLen[nDist - 1] === 0) nDist--;
+  const all = new Uint8Array(nLit + nDist);
+  all.set(litLen.subarray(0, nLit), 0);
+  all.set(distLen.subarray(0, nDist), nLit);
+  const rle = [];
+  let i = 0;
+  while (i < all.length) {
+    const v = all[i];
+    if (v === 0) {
+      let run = 1;
+      while (i + run < all.length && all[i + run] === 0) run++;
+      let r = run;
+      while (r >= 11) {
+        const take = Math.min(r, 138);
+        rle.push([18, take - 11, 7]);
+        r -= take;
+      }
+      if (r >= 3) {
+        rle.push([17, r - 3, 3]);
+        r = 0;
+      }
+      while (r-- > 0) rle.push([0, 0, 0]);
+      i += run;
+    } else {
+      let run = 1;
+      while (i + run < all.length && all[i + run] === v) run++;
+      rle.push([v, 0, 0]);
+      let r = run - 1;
+      while (r >= 3) {
+        const take = Math.min(r, 6);
+        rle.push([16, take - 3, 2]);
+        r -= take;
+      }
+      while (r-- > 0) rle.push([v, 0, 0]);
+      i += run;
+    }
+  }
+  const clFreq = new Int32Array(19);
+  for (let k = 0; k < rle.length; k++) clFreq[rle[k][0]]++;
+  const clLen = huffmanLengths(clFreq, 7);
+  let hclen = 19;
+  while (hclen > 4 && clLen[CL_ORDER[hclen - 1]] === 0) hclen--;
+  let bits = 3 + 5 + 5 + 4 + hclen * 3;
+  for (let k = 0; k < rle.length; k++) bits += clLen[rle[k][0]] + rle[k][2];
+  let pos = start;
+  for (let k = 0; k < tokens.length; k += 2) {
+    const l = tokens[k];
+    const d = tokens[k + 1];
+    if (l === 1) {
+      bits += litLen[data[pos]];
+      pos++;
+    } else {
+      bits += litLen[LEN_SYM[l]] + LEN_BITS[l] + distLen[DIST_SYM[d]] + DIST_BITS[d];
+      pos += l;
+    }
+  }
+  bits += litLen[256];
+  return bits;
+}
+
+// Exact bit size of a token list in its cheapest block form.
+function blockBits(data, start, tokens) {
   const f = tokenFreqs(data, start, tokens);
   const litLen = huffmanLengths(f.litFreq, 15);
   const distLen = huffmanLengths(f.distFreq, 15);
   if (distLen.every((v) => v === 0)) distLen[0] = 1;
   const fb = fixedBits(data, start, tokens);
-  const savePos = bw.pos;
-  const saveBuf = bw.bitBuf;
-  const saveCnt = bw.bitCnt;
-  emitTokensDynamic(bw, data, start, tokens, isLast, litLen, distLen);
-  const dynBits = (bw.pos - savePos) * 8 + (bw.bitCnt - saveCnt);
-  if (fb <= dynBits) {
-    bw.pos = savePos;
-    bw.bitBuf = saveBuf;
-    bw.bitCnt = saveCnt;
-    emitTokensFixed(bw, data, start, tokens, isLast);
-  }
+  const db = dynamicBits(data, start, tokens, litLen, distLen);
+  return { bits: Math.min(fb, db), litLen, distLen, fixed: fb <= db };
 }
 
-// The zopfli-class deflate of `raw`: a zlib stream (0x78 0xDA, the deflate
-// payload, Adler-32).
-function zopfliDeflate(raw) {
+// One block [start, end): iterate the optimal parse up to `iters` times
+// (first with fixed costs, then with entropy costs from the previous
+// parse), keeping the token set with the smallest exact bit size.
+// Returns { tokens, bits, litLen, distLen, fixed }.
+function parseBlock(data, start, end, rec, iters) {
+  let best = null;
+  let costs = fixedCosts();
+  for (let it = 0; it < iters; it++) {
+    const tokens = optimalParse2(data, start, end, rec, costs);
+    const bb = blockBits(data, start, tokens);
+    if (best === null || bb.bits < best.bits) best = { tokens, ...bb };
+    const f = tokenFreqs(data, start, tokens);
+    costs = entropyCosts(f.litFreq, f.distFreq);
+  }
+  return best;
+}
+
+// Block splitting on a token stream (zopfli's BlockSplitLZ77, coarse):
+// try splitting the token range [ts, te) at the best point by exact bit
+// cost, recursing while a split helps and parts stay above minTokens.
+// Returns an array of [tokenStart, tokenEnd] ranges.
+function splitTokens(data, start, tokens, maxParts) {
+  const ranges = [[0, tokens.length / 2]];
+  // Token boundaries in input positions: token k covers input positions.
+  const tokPos = new Int32Array(tokens.length / 2 + 1);
+  {
+    let pos = start;
+    for (let k = 0, t = 0; k < tokens.length; k += 2, t++) {
+      tokPos[t] = pos;
+      pos += tokens[k];
+    }
+    tokPos[tokens.length / 2] = pos;
+  }
+  const costOf = (a, b) => {
+    if (b <= a) return 0;
+    return blockBits(data, tokPos[a], tokens.slice(a * 2, b * 2)).bits;
+  };
+  const done = new Set();
+  let parts = [[0, tokens.length / 2]];
+  while (parts.length < maxParts) {
+    // Largest unsplit part.
+    let bi = -1;
+    let blen = 10;
+    for (let i = 0; i < parts.length; i++) {
+      const len = parts[i][1] - parts[i][0];
+      if (len > blen && !done.has(i)) {
+        blen = len;
+        bi = i;
+      }
+    }
+    if (bi === -1) break;
+    const [s, e] = parts[bi];
+    const orig = costOf(s, e);
+    // 9-point search for the best split (zopfli's FindMinimum, coarse).
+    let lo = s + 1;
+    let hi = e - 1;
+    let bestSplit = -1;
+    let bestCost = Infinity;
+    for (;;) {
+      if (hi - lo <= 9) {
+        for (let i = lo; i <= hi; i++) {
+          const c = costOf(s, i) + costOf(i, e);
+          if (c < bestCost) {
+            bestCost = c;
+            bestSplit = i;
+          }
+        }
+        break;
+      }
+      const step = Math.floor((hi - lo) / 10);
+      let bi2 = -1;
+      let bc = Infinity;
+      for (let q = 1; q <= 9; q++) {
+        const i = lo + q * step;
+        const c = costOf(s, i) + costOf(i, e);
+        if (c < bc) {
+          bc = c;
+          bi2 = i;
+        }
+      }
+      if (bc >= bestCost) break;
+      bestCost = bc;
+      bestSplit = bi2;
+      lo = Math.max(s + 1, bi2 - step);
+      hi = Math.min(e - 1, bi2 + step);
+    }
+    if (bestSplit === -1 || bestCost >= orig) {
+      done.add(bi);
+      continue;
+    }
+    parts.splice(bi, 1, [s, bestSplit], [bestSplit, e]);
+  }
+  return { parts, tokPos };
+}
+
+// The z2 deflate of `raw`: a zlib stream.
+// opts: { chain=1024, nice=258, iters=5, blockSize=200000, maxParts=8 }
+function z2deflate(raw, opts = {}) {
+  const chain = opts.chain ?? 1024;
+  const nice = opts.nice ?? 258;
+  const iters = opts.iters ?? 5;
+  const blockSize = opts.blockSize ?? 200000;
+  const maxParts = opts.maxParts ?? 8;
   const n = raw.length;
   const bw = new BitWriter(n + (n >> 2) + 65536);
   bw.out[0] = 0x78;
@@ -1239,12 +1620,38 @@ function zopfliDeflate(raw) {
   bw.pos = 2;
   let pos = 0;
   while (pos < n) {
-    const end = Math.min(n, pos + BLOCK);
+    const end = Math.min(n, pos + blockSize);
     const winStart = Math.max(0, pos - WINDOW);
-    const lens = new Int16Array(end - pos);
-    const dists = new Int32Array(end - pos);
-    findMatches(raw, pos, end, winStart, lens, dists);
-    emitBlock(bw, raw, pos, end, end === n, lens, dists);
+    const rec = findMatches2(raw, pos, end, winStart, chain, nice);
+    // First parse of the whole block (fixed costs, 1 iteration) for the
+    // split decision, then split, then iterate each part.
+    const first = parseBlock(raw, pos, end, rec, 1);
+    let segments;
+    if (maxParts > 1 && first.tokens.length / 2 >= 20) {
+      const sp = splitTokens(raw, pos, first.tokens, maxParts);
+      segments = sp.parts.map(([a, b]) => [sp.tokPos[a], sp.tokPos[b]]);
+    } else {
+      segments = [[pos, end]];
+    }
+    for (let s = 0; s < segments.length; s++) {
+      const [bs, be] = segments[s];
+      const isLast = end === n && s === segments.length - 1;
+      // Restrict the records to this segment: build a sub-record view by
+      // offsetting (records are per absolute position; optimalParse2 takes
+      // absolute start/end and indexes rec by position-start of the BLOCK,
+      // so slice the record arrays to the segment).
+      const off = bs - pos;
+      const sub = {
+        cnt: rec.cnt.subarray(off, off + (be - bs)),
+        recL: rec.recL.subarray(off * MAXREC, off * MAXREC + (be - bs) * MAXREC),
+        recD: rec.recD.subarray(off * MAXREC, off * MAXREC + (be - bs) * MAXREC),
+      };
+      const parsed = segments.length === 1 && iters === 1 ? first : parseBlock(raw, bs, be, sub, iters);
+      // Recompute exact bits for the chosen tokens (parseBlock already
+      // returns them in `bits`/`fixed`/`litLen`/`distLen`).
+      if (parsed.fixed) emitTokensFixed(bw, raw, bs, parsed.tokens, isLast);
+      else emitTokensDynamic(bw, raw, bs, parsed.tokens, isLast, parsed.litLen, parsed.distLen);
+    }
     pos = end;
   }
   bw.flush();
@@ -1255,7 +1662,6 @@ function zopfliDeflate(raw) {
   bw.out[bw.pos++] = adler & 0xff;
   return bw.out.subarray(0, bw.pos);
 }
-
 // ---------------------------------------------------------------------------
 // Main: every instance under /input, in sorted order.
 // ---------------------------------------------------------------------------
