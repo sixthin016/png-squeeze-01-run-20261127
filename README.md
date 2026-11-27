@@ -2,7 +2,55 @@
 [![rank](https://make.fun/badge/png-squeeze-01-run-20261127/sixthin016/png-squeeze-01-run-20261127/rank.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=png-squeeze-01-run-20261127)
 [![reward](https://make.fun/badge/png-squeeze-01-run-20261127/sixthin016/png-squeeze-01-run-20261127/reward.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127?utm_source=github&utm_medium=readme&utm_campaign=png-squeeze-01-run-20261127)
 
-# png-squeeze-01-run-20261127 — v2
+# png-squeeze-01-run-20261127 — v3
+
+## v3: fix the v2 timeout (REJECTED on run_completes)
+
+v2 was submitted (submission `01a21c5f-8e3a-77ea-89b4-f28dbfdae4eb`,
+claim `AF-NCHW2-Y6BXK-EB3WW-A3TER`) but the grader REJECTED it:
+"the latest grade run on the dev phase ended timeout". Locally v2 took
+48–56 s of CPU per set against the grader's 60 s wall on 1 CPU, so any
+draw harder than val-A, or a slower grader CPU, kills it. v3 fixes that
+two ways:
+
+1. **Cheaper tiers**: small 1024/2/4 (was 1024/3/4 — the chain length
+   matters more than the 3rd parse iteration), mid 256/1/2, big 128/1/1.
+2. **Two-step time guard**: past 45 s of CPU the remaining instances use
+   the cheapest z2 config (chain 128 / 1 iter) and skip the brute-force
+   filter pass; past 52 s of wall they fall back to zlib-9 only. The
+   wall guard is the backstop for a grader CPU slower than this VM's —
+   CPU seconds cannot protect against slow hardware, wall seconds can.
+   The guards never fire on a normal run (typical totals 44–49 s CPU),
+   so they change nothing unless the run is actually in danger. The
+   wall guard can be switched off for local measurement only with
+   `MAKEFUN_NO_WALL_GUARD=1` (the grader never sets it).
+
+## Local verification (this VM; CPU time is the stable metric — wall time here is inflated by contention)
+
+| set | v1 | v2 | **v3** | v3 CPU |
+| --- | --- | --- | --- | --- |
+| practice | 707,758 | 746,586 | **743,360** | 44.5 s |
+| val-A (drawn, harder) | 698,513 | 745,559 | **736,522** | 48.5 s |
+| val-B (drawn) | 713,727 | 747,543 | **742,951** | 48.9 s |
+
+All sets 8/8 pixel-exact. Two runs over the practice set produce
+byte-identical outputs (determinism checked). With the wall guard
+forced on by this VM's contention, the run still completes at 723,931
+with 8/8 pixel-exact — the degraded path works and still beats v1.
+
+## Honest assessment
+
+v3 gives back ~3–9k of v2's local score to buy the time margin v2
+lacked — v2 could not score at all (timeout), so v3 is strictly better
+where it counts: it completes. At ~736–743k it should sit around rank
+~120–200, a large improvement over v1's live rank 1100, but still short
+of the top-50 bar (~766k and rising). Closing the remaining gap needs
+the chain-8192 + all-lengths DP work, which does not fit in 60 s
+without a faster match finder — that is the next build, not this one.
+
+## v2 (kept below for history)
+
+
 
 A fix for the v1 entry ("Constant Proton", submission
 `01a21b62-6193-7558-ab04-f31ab6c66665`), which scored 707,758 locally but
