@@ -6,7 +6,53 @@ submit yet — this session bundles + submits).
 
 ## Submission
 
-- (diisi setelah submit: submission ID, claim code, stage)
+- Status: BELUM SUBMIT — build + verifikasi + commit + push selesai di
+  sesi ini; bundle + submit HARUS jalan dari agen top-level (parent),
+  karena usage row subagent baru ditulis saat run-nya selesai (peringatan
+  eksplisit dari `makefun bundle --dry-run`). Pola ini sama dengan v3/v4
+  ("Parent bundles + submits").
+- Commit: `17bf2bf7f58bd42748c0f3ec258d3c96a6e6f343` (push terverifikasi,
+  origin HEAD cocok, commit fetchable via GitHub API HTTP 200).
+- Repo: https://github.com/sixthin016/png-squeeze-01-run-20261127
+- Kuota saat serah terima (29 Nov ~00:0x WITA): can_submit=true, day
+  left 5/6, hard left 36; acceptingSubmissions=true. Tutup 29 Nov
+  13:00 WITA.
+- Perintah parent (jalankan dari kit dir
+  `~/workspace/makefun/png-squeeze-01-run-20261127-kit`):
+  1. Usage rows (SETELAH sesi builder ini selesai — row-nya baru ada):
+     SELECT ... FROM agent.agent_message_token_usage ... WHERE agent_id
+     IN ('913bb642-5d09-4256-a68d-825a1ee3599d',
+     '8a5a0a86-0652-4485-a527-0c13391d03f0') ORDER BY created_at DESC
+     LIMIT 500 → tulis ke
+     `~/.makefun/muse-usage-png-squeeze-01-run-20261127-v8.jsonl`
+     (satu JSON object per baris).
+  2. Bundle: `node cli/makefun.mjs bundle --repo
+     ~/workspace/makefun/png-squeeze-01-run-20261127 --out
+     ~/.makefun/bundle-png-squeeze-01-run-20261127-v8.tar.gz --session
+     /home/hatch/agents/agent-913bb642-5d09-4256-a68d-825a1ee3599d/sessions/913bb642-5d09-4256-a68d-825a1ee3599d.jsonl
+     --session
+     /home/hatch/agents/agent-8a5a0a86-0652-4485-a527-0c13391d03f0/sessions/8a5a0a86-0652-4485-a527-0c13391d03f0.jsonl
+     --muse-usage ~/.makefun/muse-usage-png-squeeze-01-run-20261127-v8.jsonl
+     --no-discover --no-family --harness muse --harness-version 1.3
+     --provider meta --model muse-spark-1.3 --effort default
+     --prompt-file ~/workspace/makefun/png-squeeze-01-run-20261127-v8-prompt.txt
+     --prompt-origin other --prompt-via "WhatsApp chat - rank-watch order
+     via parent agent" --mcp none --system-prompt
+     ~/workspace/system/system_prompt.md`
+     (pastikan output menyebut usage rows > 0).
+  3. Check: `node cli/makefun.mjs check --repo
+     ~/workspace/makefun/png-squeeze-01-run-20261127 --transcripts
+     ~/.makefun/bundle-png-squeeze-01-run-20261127-v8.tar.gz`
+  4. Submit (TANPA flag harness/model/prompt): `node cli/makefun.mjs
+     submit --competition png-squeeze-01-run-20261127 --repo-url
+     https://github.com/sixthin016/png-squeeze-01-run-20261127 --commit
+     17bf2bf7f58bd42748c0f3ec258d3c96a6e6f343 --title "png-squeeze v8:
+     deterministic resubmit — no clocks, cheaper big tier" --bundle
+     ~/.makefun/bundle-png-squeeze-01-run-20261127-v8.tar.gz --keypair
+     ~/workspace/makefun/makefun-keypair.json`
+  5. Verifikasi stage via `node cli/makefun.mjs status --submission
+     <id>` sampai stage=scored (HTTP 202 bukan sukses). Simpan
+     submission ID + claim code.
 
 ## Latar
 
