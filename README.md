@@ -2,7 +2,88 @@
 [![rank](https://make.fun/badge/png-squeeze-01-run-20261127/sixthin016/png-squeeze-01-run-20261127/rank.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=png-squeeze-01-run-20261127)
 [![reward](https://make.fun/badge/png-squeeze-01-run-20261127/sixthin016/png-squeeze-01-run-20261127/reward.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127?utm_source=github&utm_medium=readme&utm_campaign=png-squeeze-01-run-20261127)
 
-# png-squeeze-01-run-20261127 — v3
+# png-squeeze-01-run-20261127 — v4
+
+## v4: measured gains over v3 (live v3: rank 515/4,756, 73.5679%)
+
+v3's live score (73.5679%) sits ~7k below its own Box-local scores
+(~742.7k) — on grader-speed hardware the 45 s CPU guard fires and
+degrades the last instance(s). v4 closes part of that gap and adds real
+compression, all measured on the Simular Box with the kit scorer
+(practice / val-A / val-B, 8/8 pixel-exact everywhere):
+
+| set | v3 | **v4** | gain | v4 CPU (Box) |
+| --- | --- | --- | --- | --- |
+| practice | 743,360 | **746,005** | +2,645 | 30.1 s |
+| val-A | 742,686 | **745,662** | +2,976 | 36.2 s |
+| val-B | 742,951 | **746,505** | +3,554 | 32.9 s |
+| val-C (fresh draw, seed 0123…cdef) | 748,429 | **751,293** | +2,864 | 33.9 s |
+
+Mean gain **+3,010 points** across four sets including a fresh draw,
+so the gains are not fitted to the three known sets. Determinism
+verified: two practice runs produce byte-identical per-instance outputs
+(score 746,005 twice). Live projection: ~738k (Box gains minus the
+guard degradation the ordering cannot remove) — still short of the
+top-50 bar (~766k), but a real step; rank 515 should move up
+substantially. No pairwise gate was used anywhere (GLM/Nemotron gates
+are suspended/rejected); every number below is the kit scorer.
+
+### What changed
+
+1. **Instance ordering (guard-sensitive first).** Instances are now
+   processed in ascending expected raw size (palette/grey first,
+   RGB/RGBA last) instead of id order. The CPU guard degrades whatever
+   runs past 45 s of CPU; small-raw instances lose the most from the
+   guarded config (1024/2/4 → 128/1/1), while big-raw instances already
+   run at 128/1/1 and lose only the brute-force pass. Verified with a
+   forced 5 s CPU budget on practice: v3-order scores 722,126, v4-order
+   727,934 (**+5,808**) — the ordering alone saves a grey instance's
+   full quality. On a fast machine the guard never fires and the outputs
+   are byte-identical to v3 (verified: all three sets match v3 exactly
+   before the E1/E2 changes).
+2. **Finer block splits (E1).** maxParts 4→8 (small tier), 2→4 (mid),
+   1→2 (big). The split search was only 0.4 s/set, so finer splits are
+   nearly free: +1,199 / +829 / +1,031 points for ~+2 s CPU.
+3. **Third DP iteration on the small tier (E2).** iters 2→3 for
+   raw ≤ 1.2 MB: +1,446 / +2,147 / +2,523 points for ~+0.6 s CPU.
+   The extra iteration helps grey instances most (practice i004
+   −443 B).
+4. **Dead-code removal (v4a).** The 3-byte chain's `prev` array was
+   write-only (only `head` is read, for the length-3 fallback) and
+   `prev4` needs no `-1` fill (entries are written on insert before any
+   read). Byte-identical output, ~0 s saved (measured) — kept as cleanup.
+
+### Measured and REJECTED (do not re-try without new evidence)
+
+- **Good-length chain cut (v4b):** once a ≥32 match is found, cut the
+  remaining chain to 1/4 (≥128 → 8). Saves ~3 s/set but costs
+  −2,943 / −718 / −1,963 points — the chain depth is load-bearing,
+  especially on flat instances. Bad trade.
+- **Run-skip (v4c):** skip the chain walk when the distance-1 run seed
+  is ≥16. Saves ~7 s/set but costs −14,309 / −2,304 / −2,936 points
+  (practice flat i001 +844 B) — the walk finds much longer matches
+  than the run seed on flat data. Bad trade.
+- **Quick-reject in the chain walk:** inlining the first-byte check
+  before `matchLen` — measured ~0 s (V8 already inlines it). Reverted.
+- **Dropping the brute-force filter pass:** worth **+3,372 points**
+  on practice for 3.5 s (grey i004 alone gains 3,986 B) — definitely keep.
+- **Wall-guard redesign (cheap z2 instead of zlib-9 at 52 s):**
+  rejected — under a contended machine (wall/CPU ≈ 1.6×, as seen on
+  the VM) cheap-z2 fallbacks would push the run past the 60 s timeout
+  (score 0); zlib-9 is the correct insurance. The ordering already
+  puts the wall-guard victims (big-tier instances) where they lose
+  least in absolute points.
+
+### Time budget / guard behaviour
+
+v4's unguarded CPU is ~10% above v3's, so on grader-speed hardware
+the 45 s CPU guard still fires — but the ordering makes the degraded
+instance(s) big-tier ones (≈0–5 pts lost, vs ~46 pts for a grey
+instance). The 52 s wall guard never fires on a quiet grader
+(live v3 ≈ uncontended-VM score proves the grader is quiet). VM runs
+are pessimistic for wall time (the VM is contended: wall/CPU ≈ 1.6×)
+and must not be read as grader predictions; CPU time is the stable
+metric. Do not raise the wall guard: see the rejected item above.
 
 ## v3: fix the v2 timeout (REJECTED on run_completes)
 

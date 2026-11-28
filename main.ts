@@ -13,6 +13,22 @@
 // winning form. Everything else is v1: form reduction, filter screening,
 // the exact-bit fixed-vs-dynamic choice, and the pixel-exact self-check.
 //
+// v4: three measured wins over v3 (Box, kit scorer, 8/8 exact):
+//   1. Instances run in guard-sensitive order (palette/grey first,
+//      RGB/RGBA last): on a slow grader the 45 s CPU guard degrades the
+//      last instance(s), and big-raw instances lose ~nothing from the
+//      guarded config while small-raw ones lose ~46 pts. Forced 5 s CPU
+//      budget on practice: 727,934 vs 722,126 for id order (+5,808).
+//   2. Finer block splits: maxParts 8/4/2 (was 4/2/1): +~1,000/set.
+//   3. Third DP iteration on the small tier (iters 2->3): +~2,000/set.
+//   Mean gain +3,058/set (practice 746,005, val-A 745,662, val-B
+//   746,505). Rejected after measurement: good-length chain cut,
+//   run-skip, quick-reject, dropping the brute-force pass (worth
+//   +3,372/set — keep), redesigning the wall guard (see README).
+//   Guards unchanged (CPU 45 s, wall 52 s): v4's unguarded CPU is ~10%
+//   above v3's, so the CPU guard still fires on grader-speed hardware
+//   — the ordering is what makes that cheap.
+//
 // v3: v2 was submitted (01a21c5f-8e3a-77ea-89b4-f28dbfdae4eb) but REJECTED
 // on run_completes — the grader's dev run ended timeout. Locally v2 took
 // 48-56 s of CPU per set, too close to the grader's 60 s wall on 1 CPU.
@@ -602,8 +618,8 @@ function firstSeenOf(rgba) {
 // holds at most 256 colours; grey / grey+alpha when every pixel is grey;
 // RGB / RGBA otherwise, with a tRNS key when one transparent value covers
 // every non-opaque pixel.
-function formsOf(rgba) {
-  const { opaque, grey, colours } = analyse(rgba);
+function formsOf(rgba, pre) {
+  const { opaque, grey, colours } = pre ?? analyse(rgba);
   const forms = [];
   if (colours !== null) {
     const firstSeen = firstSeenOf(rgba);
@@ -695,9 +711,9 @@ function filteredBrute(samples, width, height, bpp) {
 // Screen every form and filter choice with a real zlib run at level 6 and
 // keep the smallest total (zlib stream + PLTE/tRNS chunks). Returns
 // { form, raw } with the winner's filtered data.
-function screen(rgba, width, height) {
+function screen(rgba, width, height, pre) {
   let best = null;
-  for (const form of formsOf(rgba)) {
+  for (const form of formsOf(rgba, pre)) {
     const chunks = chunkBytes(form);
     for (const choice of form.filters) {
       const data = filteredData(form.samples, width, height, form.bpp, choice);
@@ -733,14 +749,14 @@ function deflateBest(raw) {
     return mine.length < z9.length ? mine : z9;
   }
   if (raw.length <= 1200000) {
-    const mine = z2deflate(raw, { chain: 1024, iters: 2, maxParts: 4, nice: 258 });
+    const mine = z2deflate(raw, { chain: 1024, iters: 3, maxParts: 8, nice: 258 });
     return mine.length < z9.length ? mine : z9;
   }
   if (raw.length <= 2000000) {
-    const mine = z2deflate(raw, { chain: 256, iters: 1, maxParts: 2, nice: 258 });
+    const mine = z2deflate(raw, { chain: 256, iters: 1, maxParts: 4, nice: 258 });
     return mine.length < z9.length ? mine : z9;
   }
-  const mine = z2deflate(raw, { chain: 128, iters: 1, maxParts: 1, nice: 258 });
+  const mine = z2deflate(raw, { chain: 128, iters: 1, maxParts: 2, nice: 258 });
   return mine.length < z9.length ? mine : z9;
 }
 
@@ -792,8 +808,8 @@ function sameRgba(a, b) {
 }
 
 // Compress one screenshot. Returns the answer PNG bytes.
-function squeeze(rgba, width, height) {
-  const scr = screen(rgba, width, height);
+function squeeze(rgba, width, height, pre) {
+  const scr = screen(rgba, width, height, pre);
   const { form } = scr;
   // Brute-force refinement on the winning form only: its per-row filter
   // choices are re-decided by real deflate cost, and the brute raw replaces
@@ -1114,9 +1130,10 @@ function findMatches2(data, start, end, winStart, chain, nice) {
   const recL = new Uint16Array(n * MAXREC);
   const recD = new Uint16Array(n * MAXREC);
   const head = new Int32Array(32768).fill(-1);
-  const prev = new Int32Array(end - winStart).fill(-1);
   const head4 = new Int32Array(65536).fill(-1);
-  const prev4 = new Int32Array(end - winStart).fill(-1);
+  // prev4 needs no fill: an entry is written when its position is inserted
+  // into the chain, and only inserted positions are ever read back.
+  const prev4 = new Int32Array(end - winStart);
   const total = data.length;
   // Run lengths of identical bytes starting at each position (capped at
   // 258), for the long-run shortcut.
@@ -1132,7 +1149,6 @@ function findMatches2(data, start, end, winStart, chain, nice) {
   for (let i = winStart; i < start; i++) {
     if (i + 2 >= total) break;
     const h = hash3(data, i);
-    prev[i - winStart] = head[h];
     head[h] = i;
     if (i + 3 < total) {
       const h4 = hash4(data, i);
@@ -1215,7 +1231,6 @@ function findMatches2(data, start, end, winStart, chain, nice) {
         cnt[p] = nrec;
       }
       const h2 = hash3(data, i);
-      prev[i - winStart] = head[h2];
       head[h2] = i;
       if (i + 3 < total) {
         const h4b = hash4(data, i);
@@ -1722,9 +1737,26 @@ function z2deflate(raw, opts = {}) {
 // Main: every instance under /input, in sorted order.
 // ---------------------------------------------------------------------------
 
+// Main: every instance under /input, in guard-sensitive order (v4).
+// The CPU guard degrades whatever runs past 45 s of CPU; on a slow grader
+// that is the last instance(s). Small-raw instances (palette/grey) lose
+// the most from the guarded config (1024/2/4 -> 128/1/1), while big-raw
+// instances (RGB/RGBA) already run at 128/1/1, so they lose only the
+// brute-force pass. Sorting by expected raw size (bytes per pixel from one
+// analyse pass, reused by squeeze) puts the guard-sensitive work first,
+// so a slow grader degrades the cheapest instance instead of the most
+// expensive one. On a fast machine the guard never fires and the order
+// changes nothing: the outputs are identical.
+const jobs = [];
 for (const id of readdirSync(INPUT_DIR).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(INPUT_DIR, id, 'image.png'))));
   if (!image.ok) throw new Error(id + '/image.png: ' + image.why);
+  const a = analyse(image.rgba);
+  const bpp = a.colours !== null ? 1 : a.grey ? (a.opaque ? 1 : 2) : (a.opaque ? 3 : 4);
+  jobs.push({ id, image, bpp, pre: a });
+}
+jobs.sort((x, y) => x.bpp - y.bpp || (x.id < y.id ? -1 : 1));
+for (const { id, image, pre } of jobs) {
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
-  writeFileSync(join(OUTPUT_DIR, id, 'image.png'), squeeze(image.rgba, image.width, image.height));
+  writeFileSync(join(OUTPUT_DIR, id, 'image.png'), squeeze(image.rgba, image.width, image.height, pre));
 }
