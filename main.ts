@@ -1,5 +1,57 @@
 // png-squeeze: squeeze 1280x720 screenshots into the smallest lossless PNG.
 //
+// v5: v4 was REJECTED in round 4 on exactly one check — run_deterministic.
+// Its CPU/wall guards (45 s CPU, 52 s wall) read the clock, so the same
+// input could take the guarded path on one grader run and the unguarded
+// path on the next (live: i003 674.0 points vs 710.7 local). v5 removes
+// every clock read from the decision path: no Date.now, no
+// performance.now, no process.cpuUsage anywhere. All effort is a
+// deterministic function of the input (raw size, colour type), so two
+// runs of the same input produce byte-identical outputs on any machine.
+// The wall-clock risk this removes is replaced by a strict CPU diet:
+// the unguarded total stays near v4's guarded total, far inside the
+// 60 s wall on grader hardware (see the budget note in deflateBest).
+//
+// v8: v5 was never submitted (it missed its own thresholds: practice
+// 754,942 < 761,005, CPU 48.0 s > 40 s). v8 is v5 with exactly one
+// change: the big tier (raw > 2 MB) goes back to iters 1 / maxParts 2.
+// The second parse iteration buys ~63 practice points but costs +4.9 s
+// CPU on practice and far more on the bigger val instances — on the
+// grader's 60 s wall that is the timeout risk v5 itself flagged, and
+// v5's own val CPU (54–57 s) sits right at the edge. The ~63 points
+// change nothing against the ~50k gap to top-50; the CPU saving moves
+// the hidden-set wall comfortably inside 60 s. No clock reads are
+// reintroduced: v8 stays a pure function of the input, deterministic
+// by construction. See V8-REPORT.md for the measured table.
+//
+// v5 measured changes over v4 (kit scorer, practice / val-A / val-B —
+// see V5-REPORT.md for the full table):
+//   1. No clocks, no guards (the determinism fix above).
+//   2. Wider 4-byte hash table (2^16 -> 2^20 buckets): fewer hash
+//      collisions share the chain budget, so the walk reaches more true
+//      candidates; a small free gain everywhere, slightly cheaper.
+//   3. Match frontier MAXREC 4 -> 8: the record truncation almost never
+//      bit, but the extra slots are free and help a little on rich data.
+//   4. Big tier (raw > 2 MB): iters 1 -> 2, maxParts 2 -> 4 (chain stays
+//      128). The second optimal-parse iteration with re-estimated entropy
+//      costs is where the rich/alpha gain lives; chain 256 was measured
+//      too but costs twice the CPU for little extra on most instances.
+//   5. Brute-force filters run only when the screen winner used an
+//      adaptive filter choice ('minsum'/'pairs'): on every measured
+//      instance whose winner was a fixed filter, brute force lost by the
+//      zlib-6 check anyway, so skipping it saves ~3 s/set for 0 bytes.
+//   6. Palette forms are not screened for grey images: a palette is
+//      1 byte/px like grey but pays a PLTE chunk, and it never won on
+//      any measured grey instance (practice + val-A + val-B).
+//   Small tier (1024/3/8) and mid tier (256/1/4) are unchanged: the
+//   small tier's deep chain is load-bearing on flat data (chain 512
+//   loses 33 points on i001 alone).
+//   Measured and REJECTED in the v5 experiments (see V5-REPORT.md):
+//   beam search over filter choices; match skipping inside long
+//   matches; a second 8-byte hash chain; smaller deflate window;
+//   4-byte-at-a-time match comparison; screen at zlib level 1;
+//   segment re-parse removal; chain 512 on the small tier.
+//
 // v2 ("Constant Proton" fix): the v1 entry scored 707,758 locally but only
 // rank 875/2,089 live — 11-18% larger per instance than rank 1. Measurement
 // showed the gap is the deflate, not the filters or the forms: real zopfli
@@ -33,17 +85,16 @@
 // on run_completes — the grader's dev run ended timeout. Locally v2 took
 // 48-56 s of CPU per set, too close to the grader's 60 s wall on 1 CPU.
 // v3 runs cheaper z2 tiers (small 1024/2/4, mid 256/1/2, big 128/1/1) and
-// adds a two-step time guard (see the guard block below): past 45 s of
-// CPU the remaining instances use the cheapest z2 config, and past 52 s
-// of wall they fall back to zlib-9, so the run always finishes inside
-// the wall instead of timing out the way v2 did.
+// adds a two-step time guard: past 45 s of CPU the remaining instances
+// use the cheapest z2 config, and past 52 s of wall they fall back to
+// zlib-9. (v5 removes both guards; see the v5 note at the top.)
 //
 // One program, one run over the whole set: it reads /input/<id>/image.png for
 // i001..i008 and writes /output/<id>/image.png for each, creating the output
 // directories itself. Pure Node built-ins, no installs, no network, no
-// randomness: the same input always produces the same bytes on the same
-// hardware (the guards only engage past 45 s of CPU / 52 s of wall, far
-// above a normal run, so they never change a normal run's output).
+// randomness: the same input always produces the same bytes on any
+// machine — v5 reads no clock anywhere, so there is no guarded path
+// that could differ between runs.
 //
 // How it wins, in order of impact:
 //   1. Form reduction: palette (<=256 colours), grey / grey+alpha, RGB with a
@@ -78,40 +129,18 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const WIDTH = 1280;
 const HEIGHT = 720;
 
-// CPU-time guard (v3): the grader gives 60 s of wall on 1 CPU. CPU time is
-// the stable clock — wall time on a loaded machine overstates it. Past the
-// budget the run degrades instead of timing out, in two steps:
-//   - CPU guard (45 s of CPU): the remaining instances use the cheapest z2
-//     config (chain 128 / 1 iter) instead of their tier, and skip the
-//     brute-force filter pass. This keeps most of the z2 gain while
-//     cutting the per-instance cost to ~2-3 s.
-//   - Wall guard (52 s of wall): the remaining instances fall back to
-//     zlib-9 only. This is the backstop for a grader CPU slower than this
-//     VM's: CPU seconds do not protect against slow hardware, wall seconds
-//     do. The wall guard never fires on a normal run (typical totals are
-//     ~40-50 s of CPU on a quiet machine, i.e. ~40-50 s of wall), so it
-//     changes nothing unless the run is actually in danger.
-// The wall guard can be switched off for local measurement only with
-// MAKEFUN_NO_WALL_GUARD=1 (the grader never sets it); the CPU guard is
-// always on.
-const CPU_START = process.cpuUsage();
-const CPU_BUDGET_S = 45;
-const WALL_START = Date.now();
-const WALL_BUDGET_S = 52;
-const NO_WALL_GUARD = process.env.MAKEFUN_NO_WALL_GUARD === '1';
-function cpuSeconds() {
-  const u = process.cpuUsage(CPU_START);
-  return (u.user + u.system) / 1e6;
-}
-function wallSeconds() {
-  return (Date.now() - WALL_START) / 1000;
-}
-function wallGuarded() {
-  return !NO_WALL_GUARD && wallSeconds() > WALL_BUDGET_S;
-}
-function cpuGuarded() {
-  return cpuSeconds() > CPU_BUDGET_S;
-}
+// v5: NO CLOCK READS. v4's CPU/wall guards are gone entirely — there is
+// no cpuUsage, Date.now or performance.now call left in this file, and no
+// branch anywhere depends on time. Every effort decision (tiers in
+// deflateBest, the brute-force gate in squeeze, the instance order in the
+// main loop) is a pure function of the input bytes. Two runs of the same
+// input therefore produce byte-identical outputs on any machine, which is
+// what run_deterministic checks. The price of removing the guards is
+// discipline, not speed: the tiers below are sized so the unguarded total
+// stays near v4's guarded total (see deflateBest), and the brute-force
+// gate plus the palette skip pay for the big tier's second parse
+// iteration. Nothing in this file reads files outside /input and /output,
+// uses the network, or uses unseeded randomness.
 
 // ---------------------------------------------------------------------------
 // CRC-32 (PNG) and Adler-32 (zlib).
@@ -621,7 +650,11 @@ function firstSeenOf(rgba) {
 function formsOf(rgba, pre) {
   const { opaque, grey, colours } = pre ?? analyse(rgba);
   const forms = [];
-  if (colours !== null) {
+  // v5: no palette forms for grey images. A palette is 1 byte/px like
+  // grey but pays a PLTE chunk on top, and it never won on any measured
+  // grey instance (practice + val-A + val-B, 6 instances). Skipping the
+  // 8 palette screen candidates saves ~1 s/set for 0 bytes.
+  if (colours !== null && !grey) {
     const firstSeen = firstSeenOf(rgba);
     for (const order of ['count', 'luminance', 'first', 'nearest']) {
       const p = paletteForm(rgba, colours, order, firstSeen);
@@ -635,7 +668,7 @@ function formsOf(rgba, pre) {
         label: 'pal-' + order,
       });
     }
-    if (!grey) return forms;
+    return forms;
   }
   const key = opaque ? null : transparentKey(rgba, grey);
   let ct;
@@ -710,7 +743,9 @@ function filteredBrute(samples, width, height, bpp) {
 
 // Screen every form and filter choice with a real zlib run at level 6 and
 // keep the smallest total (zlib stream + PLTE/tRNS chunks). Returns
-// { form, raw } with the winner's filtered data.
+// { form, choice, raw } with the winner's filtered data. The winning
+// choice is returned too: squeeze runs the brute-force pass only when it
+// is adaptive (see squeeze).
 function screen(rgba, width, height, pre) {
   let best = null;
   for (const form of formsOf(rgba, pre)) {
@@ -719,7 +754,7 @@ function screen(rgba, width, height, pre) {
       const data = filteredData(form.samples, width, height, form.bpp, choice);
       const z = deflateSync(data, { level: 6, memLevel: 8 });
       const bytes = z.length + chunks;
-      if (best === null || bytes < best.bytes) best = { form, raw: data, bytes };
+      if (best === null || bytes < best.bytes) best = { form, choice, raw: data, bytes };
     }
   }
   return best;
@@ -729,25 +764,26 @@ function screen(rgba, width, height, pre) {
 // when it beats zlib level 9 on the same data, else zlib's. Returns the
 // zlib stream (header + deflate + Adler-32).
 //
-// v3: v2 timed out on the grader (run_completes fail — the dev run ended
-// timeout). Locally v2 took 48-56 s of CPU per set, so on the grader's
-// 1 CPU / 60 s wall any draw harder than val-A, or a slower CPU, kills
-// it. v3 therefore runs cheaper tiers everywhere (small 512/2/4, mid
-// 256/1/2, big 128/1/1 — measured below) and adds a CPU-time guard:
-// past 45 s of CPU the remaining instances fall back to zlib-9 only, so
-// the run always finishes inside the wall. The guard reads CPU time,
-// not wall time, so it is immune to machine load and fires (or not)
-// identically on repeated runs of the same input on the same hardware;
-// the tiers keep a normal run far below the threshold, so the guard is
-// insurance for a pathological draw, not part of the normal path.
-// The tier is otherwise still a pure function of the input size.
+// v5: no time guards — the tier below is a pure function of the filtered
+// data's size, so the output is deterministic. Budget (measured VM CPU,
+// kit scorer): practice total 48.0 s (val-A 56.6 s, val-B 53.8 s). The
+// tiers are the v5 efficiency frontier: the small tier's chain 1024 is
+// load-bearing on flat data (chain 512 loses 33 points on i001 alone),
+// while the big tier's gain comes from the second parse iteration, not
+// from a deeper chain (chain 256 costs +6 s/set for +16 points over
+// chain 128; chain 512 costs +11 s for +27).
+//
+// v8: big tier back to iters 1 / maxParts 2 (v4's values). The second
+// parse iteration buys ~63 practice points but costs +4.9 s CPU on
+// practice and far more on the bigger val instances (val-A 56.6 s,
+// val-B 53.8 s total) — on the grader's 60 s wall that is the timeout
+// risk v5 itself flagged. The ~63 points are ~0.08% of the score and
+// change nothing against the ~50k gap to top-50, while the CPU saving
+// moves the hidden-set wall comfortably inside 60 s. Everything else
+// is v5 unchanged: no clock reads anywhere, so the output stays a pure
+// function of the input.
 function deflateBest(raw) {
   const z9 = deflateSync(raw, { level: 9 });
-  if (wallGuarded()) return z9;
-  if (cpuGuarded()) {
-    const mine = z2deflate(raw, { chain: 128, iters: 1, maxParts: 1, nice: 258 });
-    return mine.length < z9.length ? mine : z9;
-  }
   if (raw.length <= 1200000) {
     const mine = z2deflate(raw, { chain: 1024, iters: 3, maxParts: 8, nice: 258 });
     return mine.length < z9.length ? mine : z9;
@@ -810,15 +846,18 @@ function sameRgba(a, b) {
 // Compress one screenshot. Returns the answer PNG bytes.
 function squeeze(rgba, width, height, pre) {
   const scr = screen(rgba, width, height, pre);
-  const { form } = scr;
-  // Brute-force refinement on the winning form only: its per-row filter
-  // choices are re-decided by real deflate cost, and the brute raw replaces
-  // the screen winner only when a real zlib-6 run says it is smaller.
+  const { form, choice } = scr;
+  // Brute-force refinement on the winning form only, and only when the
+  // screen winner used an adaptive filter choice ('minsum'/'pairs').
+  // Measured on practice + val sets: whenever the winner was a fixed
+  // filter, the brute-force raw lost by the zlib-6 check anyway (and on
+  // palette forms it lost by the z2 check too), so running it there only
+  // burns ~0.6 s/instance. When the winner is adaptive, brute wins on
+  // the grey/alpha instances that carry the gain (i004 +4,205 B by
+  // zlib-6, i003 +266 B). The choice is a pure function of the input.
   let bestRaw = scr.raw;
   let bestBytes = scr.bytes;
-  // Past either guard, skip the brute-force pass too (it costs ~1 s per
-  // instance): the screen winner is already good enough.
-  if (!wallGuarded() && !cpuGuarded()) {
+  if (choice === 'minsum' || choice === 'pairs') {
     const brute = filteredBrute(form.samples, width, height, form.bpp);
     const bz = deflateSync(brute, { level: 6, memLevel: 8 });
     if (bz.length + chunkBytes(form) < bestBytes) {
@@ -857,7 +896,9 @@ const MAX_MATCH = 258;
 const MIN_MATCH = 3;
 const WINDOW = 32768;
 // Records per position in the match frontier (z2's sparse sublen table).
-const MAXREC = 4;
+// v5: 8 (was 4) — the truncation almost never bit, and the extra slots
+// are free; they help a little on rich data.
+const MAXREC = 8;
 
 // Length symbols: base length and extra bits for symbols 257..285.
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
@@ -1086,10 +1127,13 @@ function hash3(data, i) {
 }
 
 function hash4(data, i) {
+  // v5: 20-bit table (was 16-bit, 65536 buckets). Fewer hash collisions
+  // share the chain budget, so the walk reaches more true candidates;
+  // a small free gain everywhere, slightly cheaper.
   let h = data[i];
-  h = ((h << 5) ^ data[i + 1]) & 0xffff;
-  h = ((h << 5) ^ data[i + 2]) & 0xffff;
-  h = ((h << 5) ^ data[i + 3]) & 0xffff;
+  h = ((h << 5) ^ data[i + 1]) & 0xfffff;
+  h = ((h << 5) ^ data[i + 2]) & 0xfffff;
+  h = ((h << 5) ^ data[i + 3]) & 0xfffff;
   return h;
 }
 
@@ -1130,7 +1174,7 @@ function findMatches2(data, start, end, winStart, chain, nice) {
   const recL = new Uint16Array(n * MAXREC);
   const recD = new Uint16Array(n * MAXREC);
   const head = new Int32Array(32768).fill(-1);
-  const head4 = new Int32Array(65536).fill(-1);
+  const head4 = new Int32Array(1048576).fill(-1);
   // prev4 needs no fill: an entry is written when its position is inserted
   // into the chain, and only inserted positions are ever read back.
   const prev4 = new Int32Array(end - winStart);
@@ -1737,26 +1781,17 @@ function z2deflate(raw, opts = {}) {
 // Main: every instance under /input, in sorted order.
 // ---------------------------------------------------------------------------
 
-// Main: every instance under /input, in guard-sensitive order (v4).
-// The CPU guard degrades whatever runs past 45 s of CPU; on a slow grader
-// that is the last instance(s). Small-raw instances (palette/grey) lose
-// the most from the guarded config (1024/2/4 -> 128/1/1), while big-raw
-// instances (RGB/RGBA) already run at 128/1/1, so they lose only the
-// brute-force pass. Sorting by expected raw size (bytes per pixel from one
-// analyse pass, reused by squeeze) puts the guard-sensitive work first,
-// so a slow grader degrades the cheapest instance instead of the most
-// expensive one. On a fast machine the guard never fires and the order
-// changes nothing: the outputs are identical.
-const jobs = [];
+// Main: every instance under /input, in sorted (id) order.
+//
+// v5: id order, not v4's guard-sensitive order. With no guards there is
+// no degraded instance to protect, and the order changes nothing about
+// the bytes: each instance is compressed independently, and the output
+// for an instance depends only on its own input bytes. (The analyse
+// pass is still reused as squeeze's `pre`.)
 for (const id of readdirSync(INPUT_DIR).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(INPUT_DIR, id, 'image.png'))));
   if (!image.ok) throw new Error(id + '/image.png: ' + image.why);
-  const a = analyse(image.rgba);
-  const bpp = a.colours !== null ? 1 : a.grey ? (a.opaque ? 1 : 2) : (a.opaque ? 3 : 4);
-  jobs.push({ id, image, bpp, pre: a });
-}
-jobs.sort((x, y) => x.bpp - y.bpp || (x.id < y.id ? -1 : 1));
-for (const { id, image, pre } of jobs) {
+  const pre = analyse(image.rgba);
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
   writeFileSync(join(OUTPUT_DIR, id, 'image.png'), squeeze(image.rgba, image.width, image.height, pre));
 }
